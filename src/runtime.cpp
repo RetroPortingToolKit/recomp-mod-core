@@ -1702,6 +1702,11 @@ bool install_archive(Runtime& runtime, const fs::path& archive,
     return true;
 }
 
+void digest_text(const uint8_t digest[32],std::string& out) {
+    static const char hex[]="0123456789abcdef";out.resize(64);
+    for(size_t i=0;i<32;++i){out[i*2]=hex[digest[i]>>4];out[i*2+1]=hex[digest[i]&15];}
+}
+
 bool sha256_file(const fs::path& path, std::string& out,
                  std::string* error) {
     std::ifstream input(path,std::ios::binary);
@@ -1713,8 +1718,7 @@ bool sha256_file(const fs::path& path, std::string& out,
     }
     if(!input.eof()){set_error(error,"Original image or resource read failed");return false;}
     uint8_t digest[32];rmod_sha256_final(&state,digest);
-    static const char hex[]="0123456789abcdef";out.resize(64);
-    for(size_t i=0;i<32;++i){out[i*2]=hex[digest[i]>>4];out[i*2+1]=hex[digest[i]&15];}
+    digest_text(digest,out);
     return true;
 }
 
@@ -1752,25 +1756,26 @@ bool mod_runtime_initialize(const fs::path& root,
 
 #include "mod_identity.inc"
 
-bool mod_runtime_commit(const fs::path& rom_path, std::string* error) {
+static bool commit_original(const fs::path& path,const void* data,size_t size,std::string* error) {
     Runtime& runtime = state();
-    if (!runtime.initialized || rom_path.empty()) {
+    if (!runtime.initialized || (path.empty() && (!data || !size))) {
         runtime.error = "A verified original ROM is required before activating mods.";
         set_error(error, runtime.error);
         return false;
     }
-    if (!rom_path.empty()) {
-        std::string digest;
-        if (!sha256_file(rom_path, digest, &runtime.error)) {
-            set_error(error, runtime.error);
-            return false;
-        }
-        if (digest != runtime.rom_sha256) {
-            runtime.error =
-                "The selected ROM does not match this mod catalog target.";
-            set_error(error, runtime.error);
-            return false;
-        }
+    std::string digest;
+    if (data) {
+        uint8_t bytes[32];
+        rmod_sha256_compute(static_cast<const uint8_t*>(data),size,bytes);
+        digest_text(bytes,digest);
+    } else if (!sha256_file(path,digest,&runtime.error)) {
+        set_error(error,runtime.error);
+        return false;
+    }
+    if (digest != runtime.rom_sha256) {
+        runtime.error = "The selected ROM does not match this mod catalog target.";
+        set_error(error,runtime.error);
+        return false;
     }
     runtime.validation = validate(runtime);
     if (!runtime.validation.ok) {
@@ -1791,6 +1796,10 @@ bool mod_runtime_commit(const fs::path& rom_path, std::string* error) {
     runtime.committed_ready = true;
     runtime.error.clear();
     return true;
+}
+
+bool mod_runtime_commit(const fs::path& rom_path, std::string* error) {
+    return commit_original(rom_path,nullptr,0,error);
 }
 
 void mod_runtime_activate_plugins() {
@@ -2029,6 +2038,9 @@ extern "C" int rmod_resource_set(rmod_context* c,const char* p,const char* f,con
 }
 extern "C" int rmod_commit(rmod_context* c,const char* path) {
     return context_call(c,[&]{return internal_mod_runtime_commit_c(path);});
+}
+extern "C" int rmod_commit_bytes(rmod_context* c,const void* data,size_t size) {
+    return context_call(c,[&]{return RecompMod::commit_original({},data,size,nullptr);});
 }
 extern "C" void rmod_identity(const rmod_context* c,uint8_t out[32]) {
     if(c&&out)std::memcpy(out,c->runtime.committed_identity.data(),32);

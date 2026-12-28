@@ -30,6 +30,9 @@ int rmod_resource_set(rmod_context*, const char* package, const char* feature,
                        const char* resource, const char* original_image_path);
 /* Reads and hashes the original image; never opens it for writing. */
 int rmod_commit(rmod_context*, const char* original_image_path);
+/* For container readers: hash the complete original loaded image before
+ * applying any mods. Borrows the bytes for the duration of this call. */
+int rmod_commit_bytes(rmod_context*, const void* data, size_t size);
 void rmod_identity(const rmod_context*, uint8_t out[32]);
 const char* rmod_error(const rmod_context*);
 typedef void (*rmod_plugin_callback)(void);
