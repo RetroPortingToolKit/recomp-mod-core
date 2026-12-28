@@ -113,6 +113,29 @@ typedef struct rmod_diagnostic_info {
 size_t rmod_diagnostic_count(rmod_context*);
 int rmod_diagnostic_at(rmod_context*, size_t index, rmod_diagnostic_info*);
 
+/* Opt-in, called before rmod_initialize. Without it one package that cannot be
+ * read fails the whole catalog. With it the others are there, and that one is
+ * left out and listed here with the reason. Nothing of it is ever used:
+ * rmod_commit fails while a feature of it is enabled in the saved choices,
+ * with a diagnostic for its package id, an empty feature id and the resource
+ * "package:<version>". The choice survives a commit while it is disabled. */
+#define RMOD_LEFT_OUT_API 1
+int rmod_leave_out_unreadable(rmod_context*, int on);
+typedef struct rmod_left_out_info {
+    const char* package;  /* the names of its folders below packages/ */
+    const char* version;  /* empty: the whole package folder is unusable */
+    const char* message;
+    int enabled;
+} rmod_left_out_info;
+/* Borrowed strings remain valid until a catalog mutation. */
+size_t rmod_left_out_count(const rmod_context*);
+int rmod_left_out_at(const rmod_context*, size_t index, rmod_left_out_info*);
+/* Disables every feature of it. As with rmod_enable, rmod_commit saves that. */
+int rmod_left_out_disable(rmod_context*, const char* package, const char* version);
+/* Deletes its folder, at once, and reads the packages again. Choices that are
+ * not saved yet stay. A link is deleted, never what it leads to. */
+int rmod_left_out_remove(rmod_context*, const char* package, const char* version);
+
 /* Space is a consumer-defined stable id (e.g. "ram", "cartridge"). Both are
  * valid writable destinations. Disk files are never a patch destination.
  * expected/replacement arrays must both contain size bytes. */

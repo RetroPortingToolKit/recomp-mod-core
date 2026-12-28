@@ -150,6 +150,13 @@ struct Validation {
     std::vector<ResolvedPlugin> plugins;
 };
 
+struct LeftOut {
+    std::string package;   // the names of its folders, not what the manifest says
+    std::string version;   // empty: the whole package folder
+    std::string message;
+    fs::path path;
+};
+
 struct RegisteredPlugin {
     InternalModActivationCallback activation = nullptr;
     std::string resource;
@@ -164,6 +171,8 @@ struct Runtime {
     std::string rom_sha256;
     std::map<std::string, std::map<std::string, Package>> packages;
     std::map<std::string, PackageSelection> selections;
+    bool leave_out_unreadable = false;
+    std::vector<LeftOut> left_out;
     Validation validation;
     Validation committed;
     std::string error;
@@ -765,8 +774,26 @@ bool target_matches(const Package& package, const Runtime& runtime) {
         });
 }
 
+// Whether a feature of it is chosen, by the version that this folder holds. A package that nobody has
+// chosen yet counts as off: its manifest cannot say what its default is.
+bool left_out_enabled(const Runtime& runtime, const LeftOut& left) {
+    const auto found = runtime.selections.find(left.package);
+    if (found == runtime.selections.end()) return false;
+    const PackageSelection& selection = found->second;
+    if (!left.version.empty() && !selection.version.empty() && selection.version != left.version)
+        return false;
+    return std::any_of(selection.features.begin(), selection.features.end(),
+                       [](const auto& feature) { return feature.second.enabled; });
+}
+
 Validation validate(Runtime& runtime) {
     Validation result;
+    for (const LeftOut& left : runtime.left_out) {
+        if (!left_out_enabled(runtime, left)) continue;
+        result.ok = false;
+        result.diagnostics.push_back({left.package, {}, {}, {},
+                                      "package:" + left.version, left.message});
+    }
     std::map<std::string, ResolvedPlugin> claimed;
     for (const auto& [id, versions] : runtime.packages) {
         (void)versions;
@@ -878,8 +905,78 @@ bool inside(const fs::path& parent, const fs::path& child) {
     return !relative.empty() && relative != "." && *relative.begin() != "..";
 }
 
+std::string folder_name(const fs::path& path) {
+    const auto text = path.filename().u8string();
+    return std::string(text.begin(), text.end());
+}
+
+enum class ScanResult { None, Usable, Unusable };
+
+// The folder of one version. None: there is no manifest in it.
+ScanResult scan_version(const fs::path& package_dir, const fs::path& version_dir,
+                        Package& package, std::string* error) {
+    if (is_link(version_dir)) {
+        set_error(error, "package versions cannot be links"); return ScanResult::Unusable;
+    }
+    if (!fs::is_directory(version_dir)) return ScanResult::None;
+    const fs::path manifest = version_dir / "manifest.toml";
+    if (is_link(manifest)) { set_error(error, "manifest cannot be a link"); return ScanResult::Unusable; }
+    if (!fs::is_regular_file(manifest)) return ScanResult::None;
+    if (!read_manifest(manifest, package, error)) return ScanResult::Unusable;
+    if (package.id != package_dir.filename().string() ||
+        package.version != version_dir.filename().string()) {
+        set_error(error, "package directory does not match manifest: " +
+                         manifest.string());
+        return ScanResult::Unusable;
+    }
+    package.root = version_dir;
+    return ScanResult::Usable;
+}
+
+// One package folder for a context that leaves out what cannot be used. Nothing in it can stop the others.
+void scan_leaving_out(Runtime& runtime, const fs::path& package_dir) {
+    const std::string name = folder_name(package_dir);
+    const auto leave = [&](const std::string& version, const std::string& message, const fs::path& path) {
+        runtime.left_out.push_back({name, version, message, path});
+    };
+    if (is_link(package_dir)) { leave({}, "package directories cannot be links", package_dir); return; }
+    std::error_code ec;
+    if (!fs::is_directory(package_dir, ec)) return;
+    std::vector<fs::path> entries;
+    for (fs::directory_iterator it(package_dir, ec), end; !ec && it != end; it.increment(ec))
+        entries.push_back(it->path());
+    if (ec) { leave({}, "the package directory cannot be read", package_dir); return; }
+    std::sort(entries.begin(), entries.end());
+    std::vector<fs::path> without;
+    bool any = false;
+    for (const fs::path& version_dir : entries) {
+        Package package;
+        std::string why;
+        ScanResult result = ScanResult::Unusable;
+        try { result = scan_version(package_dir, version_dir, package, &why); }
+        catch (const std::exception&) { why = "the package cannot be read"; }
+        if (result == ScanResult::Usable) {
+            any = true;
+            runtime.packages[package.id][package.version] = std::move(package);
+        } else if (result == ScanResult::Unusable) {
+            any = true;
+            leave(folder_name(version_dir), why.empty() ? "the manifest cannot be read" : why, version_dir);
+        } else if (fs::is_directory(version_dir, ec)) {
+            without.push_back(version_dir);
+        }
+    }
+    if (any) {
+        for (const fs::path& version_dir : without)
+            leave(folder_name(version_dir), "there is no manifest.toml in it", version_dir);
+    } else if (!entries.empty()) {
+        // As from an archive that was unpacked by hand, without the folder of its version.
+        leave({}, "there is no manifest.toml in a folder named after its version", package_dir);
+    }
+}
+
 bool scan(Runtime& runtime, std::string* error) {
     runtime.packages.clear();
+    runtime.left_out.clear();
     const fs::path packages_root = runtime.root / "packages";
     std::error_code ec;
     fs::create_directories(runtime.root, ec);
@@ -895,6 +992,7 @@ bool scan(Runtime& runtime, std::string* error) {
     for (const fs::directory_entry& package_dir :
          fs::directory_iterator(packages_root, ec)) {
         if (ec) break;
+        if (runtime.leave_out_unreadable) { scan_leaving_out(runtime, package_dir.path()); continue; }
         if (is_link(package_dir.path())) {
             set_error(error, "package directories cannot be links"); return false;
         }
@@ -902,23 +1000,11 @@ bool scan(Runtime& runtime, std::string* error) {
         for (const fs::directory_entry& version_dir :
              fs::directory_iterator(package_dir.path(), ec)) {
             if (ec) break;
-            if (is_link(version_dir.path())) {
-                set_error(error, "package versions cannot be links"); return false;
-            }
-            if (!version_dir.is_directory()) continue;
-            const fs::path manifest = version_dir.path() / "manifest.toml";
-            if (is_link(manifest)) { set_error(error, "manifest cannot be a link"); return false; }
-            if (!fs::is_regular_file(manifest)) continue;
             Package package;
-            if (!read_manifest(manifest, package, error)) return false;
-            if (package.id != package_dir.path().filename().string() ||
-                package.version != version_dir.path().filename().string()) {
-                set_error(error, "package directory does not match manifest: " +
-                                 manifest.string());
-                return false;
-            }
-            package.root = version_dir.path();
-            runtime.packages[package.id][package.version] = std::move(package);
+            const ScanResult result = scan_version(package_dir.path(), version_dir.path(), package, error);
+            if (result == ScanResult::Unusable) return false;
+            if (result == ScanResult::Usable)
+                runtime.packages[package.id][package.version] = std::move(package);
         }
         if (ec) break;
     }
@@ -1642,7 +1728,9 @@ bool mod_runtime_initialize(const fs::path& root,
     Runtime& runtime = state();
     internal_mod_runtime_deactivate();
     auto plugins=std::move(runtime.plugins); auto resets=std::move(runtime.resets);
+    const bool leave_out_unreadable=runtime.leave_out_unreadable;
     runtime = {}; runtime.plugins=std::move(plugins); runtime.resets=std::move(resets);
+    runtime.leave_out_unreadable=leave_out_unreadable;
     runtime.root = root;
     runtime.game_id = game_id;
     runtime.rom_sha256 = rom_sha256;
@@ -1812,7 +1900,13 @@ extern "C" int internal_mod_enable(const char* package_id, const char* feature_i
         state().error = "Unknown package feature.";
         return 0;
     }
-    auto& selection = package_selection(state(), *p).features[feature_id];
+    PackageSelection& chosen = package_selection(state(), *p);
+    // The version chosen last can be one that was left out. Who turns this one on has chosen it instead.
+    if (enabled && state().leave_out_unreadable &&
+        std::none_of(chosen.features.begin(), chosen.features.end(),
+                     [](const auto& feature) { return feature.second.enabled; }))
+        chosen.version = p->version;
+    auto& selection = chosen.features[feature_id];
     selection.enabled = enabled != 0;
     selection.has_enabled = true;
     state().validation = validate(state());
@@ -2036,6 +2130,57 @@ extern "C" int rmod_diagnostic_at(rmod_context* c,size_t n,rmod_diagnostic_info*
     if(!c||!out||n>=c->runtime.validation.diagnostics.size())return 0;
     const auto& d=c->runtime.validation.diagnostics[n];
     *out={d.package_id.c_str(),d.feature_id.c_str(),d.related_package_id.c_str(),d.related_feature_id.c_str(),d.resource.c_str(),d.message.c_str()};return 1;
+}
+namespace {
+const RecompMod::LeftOut* find_left_out(rmod_context* c,const char* package,const char* version) {
+    if(package&&version)for(const auto& left:c->runtime.left_out)if(left.package==package&&left.version==version)return &left;
+    c->runtime.error="Unknown left-out package";return nullptr;
+}
+// Stops before a link is followed.
+bool has_link(const fs::path& root) {
+    std::error_code ec;
+    for(fs::recursive_directory_iterator it(root,ec),end;!ec&&it!=end;it.increment(ec))
+        if(RecompMod::is_link(it->path()))return true;
+    return (bool)ec;
+}
+}
+extern "C" int rmod_leave_out_unreadable(rmod_context* c,int on) {
+    return context_call(c,[&]{
+        if(c->runtime.initialized){c->runtime.error="Unreadable packages can only be left out before the catalog is read";return 0;}
+        c->runtime.leave_out_unreadable=on!=0;return 1;
+    });
+}
+extern "C" size_t rmod_left_out_count(const rmod_context* c) { return c?c->runtime.left_out.size():0; }
+extern "C" int rmod_left_out_at(const rmod_context* c,size_t n,rmod_left_out_info* out) {
+    if(!c||!out||n>=c->runtime.left_out.size())return 0;
+    const auto& left=c->runtime.left_out[n];
+    *out={left.package.c_str(),left.version.c_str(),left.message.c_str(),RecompMod::left_out_enabled(c->runtime,left)?1:0};return 1;
+}
+extern "C" int rmod_left_out_disable(rmod_context* c,const char* package,const char* version) {
+    return context_call(c,[&]{
+        const auto* left=find_left_out(c,package,version);if(!left)return 0;
+        if(RecompMod::left_out_enabled(c->runtime,*left))
+            for(auto& feature:c->runtime.selections[left->package].features){feature.second.enabled=false;feature.second.has_enabled=true;}
+        c->runtime.validation=RecompMod::validate(c->runtime);c->runtime.error.clear();return 1;
+    });
+}
+extern "C" int rmod_left_out_remove(rmod_context* c,const char* package,const char* version) {
+    return context_call(c,[&]{
+        const auto* found=find_left_out(c,package,version);if(!found)return 0;
+        const RecompMod::LeftOut left=*found;const fs::path packages=c->runtime.root/"packages";std::error_code ec;
+        const auto fail=[&](const char* why){c->runtime.error=why;return 0;};
+        if(RecompMod::is_link(left.path)) {
+            if(!fs::remove(left.path,ec)||ec)return fail("The link in place of this package cannot be removed"); // and not what it leads to
+        } else {
+            if(!RecompMod::inside(packages,left.path)||has_link(left.path))return fail("This package holds links or cannot be read, so its folder has to be removed by hand");
+            fs::remove_all(left.path,ec);if(ec)return fail("The folder of this package cannot be removed");
+        }
+        if(!left.version.empty())fs::remove(left.path.parent_path(),ec); // unless there is another version
+        if(!RecompMod::scan(c->runtime,&c->runtime.error))return 0;
+        const bool stays=c->runtime.packages.count(left.package)||std::any_of(c->runtime.left_out.begin(),c->runtime.left_out.end(),[&](const auto& other){return other.package==left.package;});
+        if(!stays)c->runtime.selections.erase(left.package);
+        c->runtime.validation=RecompMod::validate(c->runtime);c->runtime.error.clear();return 1;
+    });
 }
 extern "C" int rmod_apply(rmod_context* c,const rmod_patch* patches,size_t n,
                           const rmod_hook* hooks,size_t hn,const rmod_engine* e,uint8_t out[32]) {

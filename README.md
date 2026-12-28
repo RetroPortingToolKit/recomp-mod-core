@@ -31,6 +31,13 @@ read-only queries do not persist settings or activate plugins. Returned strings
 remain borrowed until a catalog or selection mutation on that context. The
 queries are additive; existing C API structures and entry points are unchanged.
 
+By default one package that cannot be read fails the whole catalog, as before.
+An engine that calls `rmod_leave_out_unreadable` before `rmod_initialize` gets
+the readable packages instead, and `rmod_left_out_at` lists the others with the
+reason, so that a launcher can show, disable (`rmod_left_out_disable`) or delete
+(`rmod_left_out_remove`) them. `rmod_commit` still fails while one of them is
+enabled in the saved choices: a chosen mod is never skipped silently.
+
 Engines with richer manifests can keep their format and system-specific resource
 or hook logic as extensions. After validating selection, original-image identity
 and resource contents, they bind their resolved SHA-256 plan with `rmod_bind_plan`

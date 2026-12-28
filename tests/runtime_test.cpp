@@ -5,7 +5,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
+#include <utility>
 #include <vector>
 #define CHECK(x) do{if(!(x)){std::fprintf(stderr,"line %d: %s (%s)\n",__LINE__,#x,rmod_error(context));return 1;}}while(0)
 static rmod_context* active=nullptr;
@@ -25,6 +27,50 @@ static int read(void* u,const char* s,uint64_t a,uint8_t* out,size_t n){auto* p=
 static int write(void* u,const char* s,uint64_t a,const uint8_t* value,size_t n){auto* e=static_cast<Engine*>(u);auto* p=memory(e,s);if(!p||a>8||n>8-a)return 0;++e->writes;if(e->fail_restore&&e->writes>2)return 0;std::memcpy(p+a,value,n);return e->writes!=e->fail_write;}
 static int hook(void* u,const char*){auto* e=static_cast<Engine*>(u);++e->hooks;return !e->fail_hook;}
 static void finish(void* u,int committed){auto* e=static_cast<Engine*>(u);if(committed)++e->commits;else{++e->rollbacks;e->hooks=0;}}
+static void write_text(const std::filesystem::path& path,const std::string& text){std::filesystem::create_directories(path.parent_path());std::ofstream(path,std::ios::binary)<<text;}
+// One package that cannot be read: the whole catalog fails without the opt-in, and only that package with it.
+static int left_out(const std::filesystem::path& root,const char* hash){
+    namespace fs=std::filesystem;const fs::path place=root/"unreadable",packages=place/"packages";const auto original=(root/"original.bin").string(),at=place.string();
+    rmod_context* context=rmod_create();CHECK(context);
+    const auto archive=[&](const char* name){return (root/(std::string(name)+".rmod")).string();};
+    const auto prepare=[&](bool leave){rmod_destroy(context);context=rmod_create();return context&&(!leave||rmod_leave_out_unreadable(context,1))&&rmod_register_plugin(context,"conflict.plugin",nullptr,other_plugin);};
+    const auto open=[&](bool leave){return prepare(leave)&&rmod_initialize(context,at.c_str(),"fixture",hash);};
+    const auto find=[&](const std::string& package,const std::string& version){rmod_left_out_info one{};for(size_t i=0;rmod_left_out_at(context,i,&one);++i)if(package==one.package&&version==one.version)return one;return rmod_left_out_info{};};
+    CHECK(open(true)&&!rmod_leave_out_unreadable(context,0)&&rmod_install(context,archive("conflict").c_str())&&rmod_left_out_count(context)==0);
+    CHECK(rmod_enable(context,"conflict","main",1)&&rmod_commit(context,original.c_str()));std::array<uint8_t,32> alone{},after{};rmod_identity(context,alone.data());
+    std::string manifest;{std::ifstream in(packages/"conflict/1/manifest.toml",std::ios::binary);manifest.assign(std::istreambuf_iterator<char>(in),{});}
+    write_text(packages/"torn/1/manifest.toml","this is no manifest");
+    CHECK(!open(false)&&*rmod_error(context)); // as ever
+    write_text(packages/"renamed/1/manifest.toml",manifest);write_text(packages/"flat/manifest.toml",manifest);write_text(packages/"flat/assets/note.txt","unpacked by hand");
+    write_text(packages/"conflict/2/note.txt","nothing else");write_text(packages/"a file.txt","no package");fs::create_directories(packages/"empty");
+    CHECK(open(true)&&rmod_feature_count(context)==1&&rmod_left_out_count(context)==4);rmod_left_out_info one{};CHECK(!rmod_left_out_at(context,4,&one)&&!rmod_left_out_at(context,0,nullptr));
+    for(const auto& [package,version]:std::vector<std::pair<const char*,const char*>>{{"torn","1"},{"renamed","1"},{"flat",""},{"conflict","2"}}){one=find(package,version);CHECK(one.message&&*one.message&&!one.enabled);}
+    CHECK(std::strstr(find("renamed","1").message,"does not match manifest")&&std::strstr(find("flat","").message,"no manifest.toml"));
+    // None of them is on, so nothing is refused, and nobody can tell the run from one without them.
+    CHECK(rmod_diagnostic_count(context)==0&&rmod_commit(context,original.c_str()));rmod_identity(context,after.data());CHECK(after==alone);
+    // One that was on when it broke. It is not left out in silence.
+    write_text(packages/"conflict/1/manifest.toml","");CHECK(open(true)&&rmod_feature_count(context)==0&&find("conflict","1").enabled&&!find("conflict","2").enabled&&!rmod_commit(context,original.c_str()));
+    rmod_diagnostic_info said{};CHECK(rmod_diagnostic_count(context)==1&&rmod_diagnostic_at(context,0,&said)&&!std::strcmp(said.package_id,"conflict")&&!*said.feature_id&&!std::strcmp(said.resource,"package:1")&&*said.message);
+    CHECK(!rmod_left_out_disable(context,"conflict","3")&&!rmod_left_out_disable(context,nullptr,"1")&&rmod_left_out_disable(context,"conflict","1")&&!find("conflict","1").enabled&&rmod_commit(context,original.c_str()));
+    CHECK(open(true)&&!find("conflict","1").enabled&&rmod_commit(context,original.c_str())); // which was saved
+    // Another version that can be read: turned on, it is the one that is chosen.
+    write_text(packages/"conflict/1/manifest.toml",manifest);CHECK(open(true)&&rmod_enable(context,"conflict","main",1)&&rmod_commit(context,original.c_str()));
+    auto second=manifest;const auto mark=second.find("version = \"1\"");CHECK(mark!=std::string::npos);second.replace(mark,13,"version = \"2\"");
+    write_text(packages/"conflict/1/manifest.toml","");write_text(packages/"conflict/2/manifest.toml",second);CHECK(open(true)&&find("conflict","1").enabled&&!rmod_commit(context,original.c_str()));
+    CHECK(rmod_enable(context,"conflict","main",0)&&rmod_enable(context,"conflict","main",1)&&!find("conflict","1").enabled&&rmod_commit(context,original.c_str()));
+    // Removed: its folder and nothing beside it, and what is chosen and not saved yet stays.
+    CHECK(rmod_enable(context,"conflict","main",0)&&rmod_left_out_remove(context,"conflict","1")&&!fs::exists(packages/"conflict/1")&&fs::exists(packages/"conflict/2/manifest.toml"));
+    rmod_feature_info feature{};CHECK(rmod_feature_at(context,0,&feature)&&!feature.enabled&&!rmod_left_out_remove(context,"conflict","1")&&!rmod_left_out_remove(context,"conflict","2"));
+    CHECK(rmod_left_out_remove(context,"flat","")&&!fs::exists(packages/"flat")&&rmod_left_out_remove(context,"torn","1")&&!fs::exists(packages/"torn")&&rmod_left_out_count(context)==1);
+    // A link goes, and what it leads to stays. A host that lets nobody make one has none to test.
+    write_text(root/"elsewhere/1/keep.txt","kept");std::error_code none;fs::create_directory_symlink(root/"elsewhere",packages/"link",none);
+    if(!none){
+        CHECK(open(true)&&rmod_left_out_count(context)==2&&find("link","").message&&rmod_left_out_remove(context,"link","")&&!fs::exists(fs::symlink_status(packages/"link"))&&fs::exists(root/"elsewhere/1/keep.txt"));
+        fs::create_directory_symlink(root/"elsewhere",packages/"renamed/1/inner",none);CHECK(!none&&!rmod_left_out_remove(context,"renamed","1")&&fs::exists(root/"elsewhere/1/keep.txt"));fs::remove(packages/"renamed/1/inner");
+    }
+    CHECK(rmod_left_out_remove(context,"renamed","1")&&rmod_left_out_count(context)==0&&open(false)&&rmod_feature_count(context)==1&&rmod_left_out_count(context)==0);
+    rmod_destroy(context);return 0;
+}
 int main(int argc,char** argv){
     if(argc!=3)return 2;
     const std::filesystem::path root=argv[1];
@@ -86,5 +132,6 @@ int main(int argc,char** argv){
     // Catalog contents are bound to the identity, independent of host paths.
     std::ofstream(root/"catalog/packages/base/1/assets/note.txt")<<"different";
     CHECK(rmod_commit(context,original.c_str()));rmod_identity(context,after.data());CHECK(after!=accepted);
+    if(left_out(root,argv[2]))return 1;
     rmod_destroy(context);std::puts("package manifests, imports, identity, context isolation and guarded transactions passed");return 0;
 }
