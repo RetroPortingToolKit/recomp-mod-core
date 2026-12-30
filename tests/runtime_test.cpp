@@ -1,4 +1,5 @@
 #include "recomp_mod.h"
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -7,6 +8,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 #define CHECK(x) do{if(!(x)){std::fprintf(stderr,"line %d: %s (%s)\n",__LINE__,#x,rmod_error(context));return 1;}}while(0)
@@ -29,7 +31,8 @@ static int hook(void* u,const char*){auto* e=static_cast<Engine*>(u);++e->hooks;
 static void finish(void* u,int committed){auto* e=static_cast<Engine*>(u);if(committed)++e->commits;else{++e->rollbacks;e->hooks=0;}}
 static void write_text(const std::filesystem::path& path,const std::string& text){std::filesystem::create_directories(path.parent_path());std::ofstream(path,std::ios::binary)<<text;}
 // One package that cannot be read: the whole catalog fails without the opt-in, and only that package with it.
-static int left_out(const std::filesystem::path& root,const char* hash){
+static int left_out(const std::filesystem::path& root,const char* hash,const std::string& data,
+                    const rmod_verified_image* image){
     namespace fs=std::filesystem;const fs::path place=root/"unreadable",packages=place/"packages";const auto original=(root/"original.bin").string(),at=place.string();
     rmod_context* context=rmod_create();CHECK(context);
     const auto archive=[&](const char* name){return (root/(std::string(name)+".rmod")).string();};
@@ -50,6 +53,8 @@ static int left_out(const std::filesystem::path& root,const char* hash){
     CHECK(rmod_diagnostic_count(context)==0&&rmod_commit(context,original.c_str()));rmod_identity(context,after.data());CHECK(after==alone);
     // One that was on when it broke. It is not left out in silence.
     write_text(packages/"conflict/1/manifest.toml","");CHECK(open(true)&&rmod_feature_count(context)==0&&find("conflict","1").enabled&&!find("conflict","2").enabled&&!rmod_commit(context,original.c_str()));
+    CHECK(!rmod_commit_bytes(context,data.data(),data.size())&&*rmod_error(context));
+    CHECK(!rmod_commit_verified(context,image)&&*rmod_error(context));
     rmod_diagnostic_info said{};CHECK(rmod_diagnostic_count(context)==1&&rmod_diagnostic_at(context,0,&said)&&!std::strcmp(said.package_id,"conflict")&&!*said.feature_id&&!std::strcmp(said.resource,"package:1")&&*said.message);
     CHECK(!rmod_left_out_disable(context,"conflict","3")&&!rmod_left_out_disable(context,nullptr,"1")&&rmod_left_out_disable(context,"conflict","1")&&!find("conflict","1").enabled&&rmod_commit(context,original.c_str()));
     CHECK(open(true)&&!find("conflict","1").enabled&&rmod_commit(context,original.c_str())); // which was saved
@@ -79,7 +84,22 @@ int main(int argc,char** argv){
     const auto initialize=[&](rmod_context* c,const char* name){return rmod_initialize(c,(root/name).string().c_str(),"fixture",argv[2]);};
     const auto install=[&](const char* name){return rmod_install(context,(root/(std::string(name)+".rmod")).string().c_str());};
     const auto original=(root/"original.bin").string();
+    std::ifstream input(original,std::ios::binary);
+    const std::string data{std::istreambuf_iterator<char>(input),std::istreambuf_iterator<char>()};
+    std::string_view remaining(data);
+    auto reader=[](void* user,void* buffer,size_t capacity,size_t* count){
+        auto& source=*static_cast<std::string_view*>(user);
+        *count=std::min(capacity,source.size());
+        source.copy(static_cast<char*>(buffer),*count);
+        source.remove_prefix(*count);
+        return 1;
+    };
+    std::array<uint8_t,32> digest{};
+    CHECK(rmod_sha256_bytes(data.data(),data.size(),digest.data()));
+    rmod_verified_image* image=nullptr;
+    CHECK(rmod_verify_image(&image,data.size(),digest.data(),reader,&remaining)==1&&image&&remaining.empty());
     CHECK(initialize(context,"catalog"));
+    CHECK(!rmod_commit_verified(context,nullptr)&&*rmod_error(context));
     CHECK(rmod_register_plugin(context,"base.plugin","video.renderer",plugin));
     CHECK(rmod_register_plugin(context,"conflict.plugin","video.renderer",other_plugin));
     CHECK(install("base"));CHECK(install("dependent"));CHECK(install("conflict"));
@@ -93,19 +113,25 @@ int main(int argc,char** argv){
     CHECK(rmod_feature_count(context)==3);rmod_feature_info info{};CHECK(rmod_feature_at(context,0,&info));CHECK(!rmod_feature_at(context,3,&info));
     CHECK(install("resource"));CHECK(rmod_enable(context,"resource","main",1));
     CHECK(!rmod_commit(context,original.c_str()));
+    CHECK(!rmod_commit_verified(context,image));
     CHECK(rmod_resource_set(context,"resource","main","donor",original.c_str()));
     CHECK(rmod_enable(context,"dependent","main",1));CHECK(!rmod_commit(context,original.c_str()));
     CHECK(rmod_diagnostic_count(context)>0);rmod_diagnostic_info diagnostic{};CHECK(rmod_diagnostic_at(context,0,&diagnostic));
     CHECK(rmod_enable(context,"base","main",1));CHECK(!rmod_option_set(context,"base","main","level","4"));
-    CHECK(rmod_option_set(context,"base","main","level","5"));CHECK(rmod_commit(context,original.c_str()));
+    CHECK(rmod_option_set(context,"base","main","level","5"));CHECK(rmod_commit_verified(context,image));
     std::array<uint8_t,32> accepted{},after{};rmod_identity(context,accepted.data());
     CHECK(rmod_activate(context));CHECK(activations==1);
     CHECK(rmod_enable(context,"conflict","main",1));CHECK(!rmod_commit(context,original.c_str()));
+    CHECK(!rmod_commit_bytes(context,data.data(),data.size())&&*rmod_error(context));
+    CHECK(!rmod_commit_verified(context,image)&&*rmod_error(context));
     rmod_identity(context,after.data());CHECK(after==accepted);
     CHECK(rmod_enable(context,"conflict","main",0));
     CHECK(!rmod_commit(context,(root/"wrong.bin").string().c_str()));
     rmod_identity(context,after.data());CHECK(after==accepted);
     auto* independent=rmod_create();CHECK(independent);CHECK(initialize(independent,"other"));CHECK(rmod_feature_count(independent)==0);
+    CHECK(rmod_initialize(independent,(root/"other").string().c_str(),"fixture",std::string(64,'0').c_str()));
+    CHECK(!rmod_commit_verified(independent,image)&&std::strstr(rmod_error(independent),"does not match"));
+    CHECK(!rmod_activate(independent));
     CHECK(rmod_feature_count(context)==4);rmod_destroy(independent);
     auto* reload=rmod_create();CHECK(reload);CHECK(initialize(reload,"catalog"));
     CHECK(rmod_register_plugin(reload,"base.plugin","video.renderer",plugin));CHECK(rmod_commit(reload,original.c_str()));
@@ -132,6 +158,8 @@ int main(int argc,char** argv){
     // Catalog contents are bound to the identity, independent of host paths.
     std::ofstream(root/"catalog/packages/base/1/assets/note.txt")<<"different";
     CHECK(rmod_commit(context,original.c_str()));rmod_identity(context,after.data());CHECK(after!=accepted);
-    if(left_out(root,argv[2]))return 1;
+    CHECK(rmod_commit_verified(context,image));rmod_identity(context,accepted.data());CHECK(accepted==after);
+    if(left_out(root,argv[2],data,image))return 1;
+    rmod_verified_image_destroy(image);
     rmod_destroy(context);std::puts("package manifests, imports, identity, context isolation and guarded transactions passed");return 0;
 }

@@ -90,7 +90,16 @@ static void identities(const fs::path& root) {
         CHECK(rmod_initialize(c,catalog.c_str(),"fixture",digest.c_str()));
         CHECK(rmod_install(c,(root/"deflated.rmod").string().c_str()));
         CHECK(rmod_commit(c,(root/"original.bin").string().c_str()));
-        rmod_identity(c,name[8]=='a'?a.data():b.data());rmod_destroy(c);
+        auto& accepted=name[8]=='a'?a:b;
+        rmod_identity(c,accepted.data());
+        CHECK(rmod_commit_bytes(c,original.data(),original.size()));
+        auto wrong=original;wrong[0]^=1;
+        CHECK(!rmod_commit_bytes(c,wrong.data(),wrong.size())&&*rmod_error(c));
+        CHECK(!rmod_commit_bytes(c,nullptr,original.size())&&*rmod_error(c));
+        CHECK(!rmod_commit_bytes(c,original.data(),0)&&*rmod_error(c));
+        std::array<uint8_t,32> after{};
+        rmod_identity(c,after.data());CHECK(after==accepted);
+        rmod_destroy(c);
     }
     CHECK(a==b);
     const auto base=root/"catalog-b/packages/shared/1/assets";

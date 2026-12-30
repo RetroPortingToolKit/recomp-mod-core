@@ -61,6 +61,16 @@ execution. `ram` and `cartridge` are both valid writable engine spaces. The core
 never patches disk images. `rmod_commit` hashes the original image through a
 bounded streaming buffer, without opening it for writing.
 
+When selection and Play both need to verify a large original, an engine that
+holds an immutable snapshot or excludes writes for the entire session can call
+`rmod_verify_image` at selection. Its reader supplies the full original through
+EOF. The core compares the size and SHA-256 and returns an opaque result on
+success (return value 1). Before `rmod_commit_verified`, confirm the selection
+still names the protected image. Each commit checks the catalog target, resolves
+the current plan and saves the choices. Destroy the result with
+`rmod_verified_image_destroy` before releasing the snapshot or protection.
+If the image can change, use `rmod_commit` or `rmod_commit_bytes` at Play.
+
 Engine adapters must accept guarded patches to loaded code as well as data;
 overlap with compiled code alone is not grounds for refusal. After a `write`
 callback returns success, subsequent guest execution must observe the modified

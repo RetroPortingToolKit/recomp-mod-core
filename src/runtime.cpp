@@ -37,6 +37,8 @@
 
 namespace fs = std::filesystem;
 
+struct rmod_verified_image { std::array<uint8_t,32> digest; };
+
 namespace RecompMod {
 static bool identity_content(const fs::path&, std::vector<uint8_t>&, std::string*);
 namespace {
@@ -1756,15 +1758,18 @@ bool mod_runtime_initialize(const fs::path& root,
 
 #include "mod_identity.inc"
 
-static bool commit_original(const fs::path& path,const void* data,size_t size,std::string* error) {
+static bool commit_original(const fs::path& path,const void* data,size_t size,
+                            const rmod_verified_image* verified,std::string* error) {
     Runtime& runtime = state();
-    if (!runtime.initialized || (path.empty() && (!data || !size))) {
+    if (!runtime.initialized || (!verified && path.empty() && (!data || !size))) {
         runtime.error = "A verified original ROM is required before activating mods.";
         set_error(error, runtime.error);
         return false;
     }
     std::string digest;
-    if (data) {
+    if (verified) {
+        digest_text(verified->digest.data(),digest);
+    } else if (data) {
         uint8_t bytes[32];
         rmod_sha256_compute(static_cast<const uint8_t*>(data),size,bytes);
         digest_text(bytes,digest);
@@ -1799,7 +1804,7 @@ static bool commit_original(const fs::path& path,const void* data,size_t size,st
 }
 
 bool mod_runtime_commit(const fs::path& rom_path, std::string* error) {
-    return commit_original(rom_path,nullptr,0,error);
+    return commit_original(rom_path,nullptr,0,nullptr,error);
 }
 
 void mod_runtime_activate_plugins() {
@@ -2040,8 +2045,38 @@ extern "C" int rmod_commit(rmod_context* c,const char* path) {
     return context_call(c,[&]{return internal_mod_runtime_commit_c(path);});
 }
 extern "C" int rmod_commit_bytes(rmod_context* c,const void* data,size_t size) {
-    return context_call(c,[&]{return RecompMod::commit_original({},data,size,nullptr);});
+    return context_call(c,[&]{return RecompMod::commit_original({},data,size,nullptr,nullptr);});
 }
+extern "C" int rmod_verify_image(rmod_verified_image** out,uint64_t size,const uint8_t expected[32],
+                                  rmod_image_reader read,void* user) {
+    if(!out)return -1;
+    *out=nullptr;
+    if(!size||size>UINT64_MAX/8||!expected||!read)return -1;
+    try {
+        std::array<uint8_t,64*1024> buffer;
+        rmod_sha256_state state;
+        rmod_sha256_init(&state);
+        uint64_t remaining=size;
+        for(;;) {
+            size_t count=buffer.size()+1;
+            if(read(user,buffer.data(),buffer.size(),&count)!=1||count>buffer.size())return -1;
+            if(!count)break;
+            if(count>remaining)return 0;
+            rmod_sha256_update(&state,buffer.data(),count);
+            remaining-=count;
+        }
+        if(remaining)return 0;
+        rmod_verified_image image;
+        rmod_sha256_final(&state,image.digest.data());
+        if(std::memcmp(image.digest.data(),expected,image.digest.size()))return 0;
+        *out=new rmod_verified_image(image);
+        return 1;
+    } catch(...) { return -1; }
+}
+extern "C" int rmod_commit_verified(rmod_context* c,const rmod_verified_image* image) {
+    return context_call(c,[&]{return RecompMod::commit_original({},nullptr,0,image,nullptr);});
+}
+extern "C" void rmod_verified_image_destroy(rmod_verified_image* image) { delete image; }
 extern "C" void rmod_identity(const rmod_context* c,uint8_t out[32]) {
     if(c&&out)std::memcpy(out,c->runtime.committed_identity.data(),32);
 }
