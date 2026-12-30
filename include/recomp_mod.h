@@ -33,6 +33,23 @@ int rmod_commit(rmod_context*, const char* original_image_path);
 /* For container readers: hash the complete original loaded image before
  * applying any mods. Borrows the bytes for the duration of this call. */
 int rmod_commit_bytes(rmod_context*, const void* data, size_t size);
+/* Reuse one check of an original which the engine keeps immutable. Read the
+ * complete image sequentially, starting at byte zero. Return 1 and set
+ * *bytes_read (zero only at EOF, at most capacity), or return 0 on error.
+ * Short reads are allowed. The core retains neither the reader nor user. */
+typedef struct rmod_verified_image rmod_verified_image;
+typedef int (*rmod_image_reader)(void* user, void* buffer, size_t capacity, size_t* bytes_read);
+/* Returns 1 and a new image on an exact match, 0 on size or digest mismatch,
+ * -1 on invalid arguments, read failure or allocation failure. Size must be
+ * nonzero. On failure *out is NULL. The digest is 32 binary bytes. */
+int rmod_verify_image(rmod_verified_image** out, uint64_t size, const uint8_t expected_sha256[32],
+                      rmod_image_reader read, void* user);
+/* Keep the same original protected against mutation from before verification
+ * through use. Check it still matches the selection before each commit.
+ * Only the original read is reused. The current catalog target, choices and
+ * resources are checked on each commit. Destroy before releasing protection. */
+int rmod_commit_verified(rmod_context*, const rmod_verified_image*);
+void rmod_verified_image_destroy(rmod_verified_image*);
 void rmod_identity(const rmod_context*, uint8_t out[32]);
 const char* rmod_error(const rmod_context*);
 typedef void (*rmod_plugin_callback)(void);
