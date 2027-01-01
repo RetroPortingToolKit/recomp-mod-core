@@ -71,6 +71,15 @@ the current plan and saves the choices. Destroy the result with
 `rmod_verified_image_destroy` before releasing the snapshot or protection.
 If the image can change, use `rmod_commit` or `rmod_commit_bytes` at Play.
 
+For repeat launches of large data images, `rmod_verify_image_cached` can
+reuse a prior full comparison. The host keeps the image immutable while in
+use and freshly fingerprints the volume, file identity, change metadata
+and entire executable. A different fingerprint, size, target or damaged
+record requires the full read. Save the record locally after a full match.
+A return value of 2 means the fingerprint matched. This deliberately trusts
+unread assets under unchanged file metadata. Use full verification instead
+when that assumption is unsuitable or the cache is untrusted.
+
 Engine adapters must accept guarded patches to loaded code as well as data;
 overlap with compiled code alone is not grounds for refusal. After a `write`
 callback returns success, subsequent guest execution must observe the modified
