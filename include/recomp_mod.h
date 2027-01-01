@@ -44,6 +44,20 @@ typedef int (*rmod_image_reader)(void* user, void* buffer, size_t capacity, size
  * nonzero. On failure *out is NULL. The digest is 32 binary bytes. */
 int rmod_verify_image(rmod_verified_image** out, uint64_t size, const uint8_t expected_sha256[32],
                       rmod_image_reader read, void* user);
+/* Optional local cache for large data images. Zero-initialize the record
+ * on first use. Under the same write exclusion as verify_image, compute a
+ * fresh fingerprint over stable file identity, change metadata and the
+ * complete program on every open. If any of these are unavailable, use
+ * verify_image instead. Persist the record in trusted local settings only.
+ * This is a performance hint, not authentication: silent changes to other
+ * data without a metadata change are outside this check. Do not use it to
+ * authorize content or in place of a required full integrity check.
+ * Returns 2 on reuse without calling read. Otherwise runs verify_image with
+ * its normal return values, updating the record only on a full match. */
+typedef struct rmod_image_cache { uint8_t bytes[32]; } rmod_image_cache;
+int rmod_verify_image_cached(rmod_verified_image** out, uint64_t size, const uint8_t expected_sha256[32],
+                             rmod_image_reader read, void* user, const uint8_t fingerprint[32],
+                             rmod_image_cache* cache);
 /* Keep the same original protected against mutation from before verification
  * through use. Check it still matches the selection before each commit.
  * Only the original read is reused. The current catalog target, choices and

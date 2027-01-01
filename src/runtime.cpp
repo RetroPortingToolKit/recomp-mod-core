@@ -2073,6 +2073,35 @@ extern "C" int rmod_verify_image(rmod_verified_image** out,uint64_t size,const u
         return 1;
     } catch(...) { return -1; }
 }
+extern "C" int rmod_verify_image_cached(rmod_verified_image** out,uint64_t size,const uint8_t expected[32],
+                                         rmod_image_reader read,void* user,const uint8_t fingerprint[32],
+                                         rmod_image_cache* cache) {
+    if(!out)return -1;
+    *out=nullptr;
+    if(!size||size>UINT64_MAX/8||!expected||!read||!fingerprint||!cache)return -1;
+    static constexpr uint8_t domain[]="recomp-mod-core/image-cache/v1";
+    uint8_t length[8];
+    for(unsigned i=0;i<8;++i)length[i]=uint8_t(size>>(8*i));
+    rmod_sha256_state state;
+    rmod_sha256_init(&state);
+    rmod_sha256_update(&state,domain,sizeof domain);
+    rmod_sha256_update(&state,length,sizeof length);
+    rmod_sha256_update(&state,expected,32);
+    rmod_sha256_update(&state,fingerprint,32);
+    rmod_image_cache key{};
+    rmod_sha256_final(&state,key.bytes);
+    if(!std::memcmp(cache->bytes,key.bytes,sizeof key.bytes)) {
+        try {
+            auto* image=new rmod_verified_image;
+            std::memcpy(image->digest.data(),expected,32);
+            *out=image;
+            return 2;
+        } catch(...) { return -1; }
+    }
+    const int result=rmod_verify_image(out,size,expected,read,user);
+    if(result==1)*cache=key;
+    return result;
+}
 extern "C" int rmod_commit_verified(rmod_context* c,const rmod_verified_image* image) {
     return context_call(c,[&]{return RecompMod::commit_original({},nullptr,0,image,nullptr);});
 }
